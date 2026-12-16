@@ -11,6 +11,7 @@ A free, open-source macOS widget for your latest email across several Gmail acco
 ## Install
 
 ```sh
+brew trust --cask itaicoffee/tap/tinymail
 brew install --cask itaicoffee/tap/tinymail
 ```
 

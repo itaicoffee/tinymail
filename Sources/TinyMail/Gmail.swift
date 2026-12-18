@@ -18,7 +18,7 @@ enum Gmail {
 
     struct Profile: Decodable { let emailAddress: String; let historyId: String }
     private struct ListResponse: Decodable {
-        struct Ref: Decodable { let id: String; let threadId: String }
+        struct Ref: Decodable { let id: String }
         let messages: [Ref]?
     }
     private struct Message: Decodable {
@@ -36,27 +36,48 @@ enum Gmail {
         try await fetch("\(baseURL)/profile", token: token)
     }
 
-    static func recent(token: String, account: String, max: Int, unreadOnly: Bool) async throws -> [MailItem] {
-        var c = URLComponents(string: "\(baseURL)/messages")!
-        var q: [URLQueryItem] = [.init(name: "labelIds", value: "INBOX"), .init(name: "maxResults", value: String(max))]
-        if unreadOnly { q.append(.init(name: "labelIds", value: "UNREAD")) }
-        c.queryItems = q
-        let list: ListResponse = try await fetch(c.url!.absoluteString, token: token)
-        let refs = list.messages ?? []
+    /// The newest inbox messages, newest first.
+    ///
+    /// A message's sender, subject, snippet and date never change; only its labels do. So messages
+    /// already in `known` aren't downloaded again: a refresh is two ids-only list calls (inbox, and
+    /// which of it is unread) plus one metadata call per message that's actually new, instead of
+    /// one call per message every time anything in the mailbox changes.
+    static func recent(token: String, account: String, max: Int, unreadOnly: Bool,
+                       known: [String: MailItem] = [:]) async throws -> [MailItem] {
+        async let inboxIds = listIds(token: token, labels: unreadOnly ? ["INBOX", "UNREAD"] : ["INBOX"], max: max)
+        // Every unread message among the newest `max` in the inbox is among the newest `max` unread ones.
+        async let unreadIds = listIds(token: token, labels: ["INBOX", "UNREAD"], max: unreadOnly ? 0 : max)
+        let ids = try await inboxIds
+        let unread = unreadOnly ? nil : Set(try await unreadIds)
 
-        let items = try await withThrowingTaskGroup(of: (Int, MailItem?).self) { group in
-            for (i, ref) in refs.enumerated() {
+        let new = ids.filter { known[$0] == nil }
+        let fetched = try await withThrowingTaskGroup(of: MailItem.self) { group in
+            for id in new {
                 group.addTask {
-                    let url = "\(baseURL)/messages/\(ref.id)?format=metadata&metadataHeaders=From&metadataHeaders=Subject"
+                    let url = "\(baseURL)/messages/\(id)?format=metadata&metadataHeaders=From&metadataHeaders=Subject"
                     let m: Message = try await fetch(url, token: token)
-                    return (i, item(from: m, account: account))
+                    return item(from: m, account: account)
                 }
             }
-            var out = [(Int, MailItem)]()
-            for try await (i, item) in group { if let item { out.append((i, item)) } }
-            return out.sorted { $0.0 < $1.0 }.map(\.1)
+            var out = [String: MailItem]()
+            for try await item in group { out[item.id] = item }
+            return out
         }
-        return items
+        return ids.compactMap { id -> MailItem? in
+            guard var item = fetched[id] ?? known[id] else { return nil }
+            item.unread = unread?.contains(id) ?? true
+            return item
+        }
+    }
+
+    /// Ids of the newest messages carrying all of `labels`. One cheap request: no message data.
+    private static func listIds(token: String, labels: [String], max: Int) async throws -> [String] {
+        guard max > 0 else { return [] }
+        var c = URLComponents(string: "\(baseURL)/messages")!
+        c.queryItems = labels.map { URLQueryItem(name: "labelIds", value: $0) }
+            + [.init(name: "maxResults", value: String(max)), .init(name: "fields", value: "messages/id")]
+        let list: ListResponse = try await fetch(c.url!.absoluteString, token: token)
+        return list.messages?.map(\.id) ?? []
     }
 
     /// Archive = remove the INBOX label from the whole thread (same as Gmail's Archive button).
@@ -166,12 +187,13 @@ enum Gmail {
 
     private static func check(_ resp: URLResponse, _ data: Data) throws {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(status) { return } // don't copy a (possibly multi-MB) body we won't read
         if status == 401 { throw GmailError.unauthorized }
         let body = String(data: data, encoding: .utf8) ?? ""
         if status == 403, body.contains("insufficient") || body.contains("SCOPE_INSUFFICIENT") {
             throw GmailError.insufficientScope
         }
-        guard (200..<300).contains(status) else { throw GmailError.http(status, body) }
+        throw GmailError.http(status, body)
     }
 
     private static func item(from m: Message, account: String) -> MailItem {

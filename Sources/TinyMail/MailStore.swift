@@ -6,10 +6,14 @@ import Foundation
 final class MailStore: ObservableObject {
     static let shared = MailStore()
 
-    @Published private(set) var itemsByAccount: [String: [MailItem]] = [:]
+    // Every @Published write, even of an equal value, re-renders the whole widget. So writes that
+    // may repeat (each poll) go through `setStatus` / `setItems`, which skip no-op writes.
+    @Published private(set) var itemsByAccount: [String: [MailItem]] = [:] { didSet { rebuildMerged() } }
     @Published private(set) var status: [String: AccountStatus] = [:]
-    @Published private(set) var lastUpdated: Date?
-    @Published private(set) var isRefreshing = false
+    /// How many rows the widget has room for. The widget sets it from its height.
+    @Published private(set) var capacity = 7
+    /// Not @Published: no view shows it, and publishing it re-rendered the widget twice per poll.
+    private(set) var isRefreshing = false
     @Published private(set) var signingIn = false
     @Published var signInError: String?
     @Published private(set) var toast: Toast?
@@ -24,6 +28,11 @@ final class MailStore: ObservableObject {
     private let prefs = Prefs.shared
     private var accessTokens: [String: (token: String, expires: Date)] = [:]
     private var historyIds: [String: String] = [:]
+    /// Account → the last fetch's messages by id, so a refresh downloads only messages it hasn't seen.
+    private var knownMessages: [String: [String: MailItem]] = [:]
+    /// How many messages the last fetch asked each account for.
+    private var fetchedLimit: [String: Int] = [:]
+    private var capacityTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var loopback: LoopbackServer?
     private var bag = Set<AnyCancellable>()
@@ -34,14 +43,9 @@ final class MailStore: ObservableObject {
     nonisolated static let unsubscribeLabel = "unsubscribe"
 
     private init() {
-        // Settings that change what we fetch → force a refetch.
-        Publishers.Merge(prefs.$count.map { _ in () }, prefs.$unreadOnly.map { _ in () })
-            .dropFirst(2)
+        prefs.$unreadOnly.dropFirst()
             .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
-            .sink { [weak self] in Task { await self?.refreshAll(force: true) } }
-            .store(in: &bag)
-        prefs.$refreshSeconds.dropFirst()
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.startPolling() } }
+            .sink { [weak self] _ in Task { await self?.refreshAll(force: true) } }
             .store(in: &bag)
 
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -56,19 +60,65 @@ final class MailStore: ObservableObject {
 
     // MARK: Derived
 
-    var unreadCount: Int {
-        itemsByAccount.values.reduce(0) { $0 + $1.filter(\.unread).count }
+    /// Every account's items, newest first. Kept sorted on write rather than sorted on every read:
+    /// the widget body, the menu bar and each keypress all read it.
+    private var merged: [MailItem] = []
+    private(set) var unreadCount = 0
+
+    private func rebuildMerged() {
+        merged = itemsByAccount.values.joined().sorted { $0.date > $1.date }
+        unreadCount = merged.reduce(0) { $0 + ($1.unread ? 1 : 0) }
     }
 
-    var combined: [MailItem] {
-        Array(itemsByAccount.values.joined().sorted { $0.date > $1.date }.prefix(prefs.count))
+    /// Rows in the order the widget shows them: the newest across all accounts, as many as are loaded.
+    /// Each account has fetched `fetchLimit`, so the newest `fetchLimit` of them all leave no gaps.
+    var visibleItems: ArraySlice<MailItem> { merged.prefix(fetchLimit) }
+
+    private func setStatus(_ s: AccountStatus, for email: String) {
+        if status[email] != s { status[email] = s }
     }
 
-    func items(for account: Account) -> [MailItem] { itemsByAccount[account.email] ?? [] }
+    private func setItems(_ items: [MailItem], for email: String) {
+        if itemsByAccount[email] != items { itemsByAccount[email] = items }
+    }
 
-    /// Rows in the order the widget shows them.
-    var visibleItems: [MailItem] {
-        prefs.layout == .combined ? combined : prefs.accounts.flatMap { items(for: $0) }
+    /// Spare rows fetched beyond what fits, so an archived row is replaced without waiting for Gmail.
+    private static let spare = 5
+    /// Rows loaded below the fold for scrolling, grown by `loadMore` as the list is scrolled to its end.
+    private static let page = 25
+    private static let maxDepth = 300
+    private var depth = page
+    /// Accounts whose last fetch came back short: there's nothing older to load.
+    private var reachedEnd: Set<String> = []
+    private var fetchLimit: Int { min(Self.maxDepth, max(depth, capacity + Self.spare)) }
+
+    /// Called as the widget is resized. Fetches more only when it grows past what's already loaded.
+    func setCapacity(_ n: Int) {
+        guard n != capacity else { return }
+        capacity = n
+        fetchIfShort(delay: .milliseconds(400)) // still dragging
+    }
+
+    /// Called when the list is scrolled to its last row: load the next page of older mail.
+    func loadMore() {
+        let accounts = prefs.accounts
+        guard !demo, depth < Self.maxDepth,
+              !accounts.allSatisfy({ reachedEnd.contains($0.email) }),
+              accounts.allSatisfy({ (fetchedLimit[$0.email] ?? 0) >= fetchLimit }) // the last page is in
+        else { return }
+        depth = min(Self.maxDepth, fetchLimit + Self.page)
+        fetchIfShort(delay: .zero)
+    }
+
+    private func fetchIfShort(delay: Duration) {
+        guard !demo, prefs.accounts.contains(where: { (fetchedLimit[$0.email] ?? 0) < fetchLimit }) else { return }
+        capacityTask?.cancel()
+        capacityTask = Task {
+            try? await Task.sleep(for: delay)
+            while isRefreshing && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
+            guard !Task.isCancelled else { return }
+            await refreshAll(force: false)
+        }
     }
 
     // MARK: Full message bodies (hover preview)
@@ -96,6 +146,9 @@ final class MailStore: ObservableObject {
 
     // MARK: Polling
 
+    /// Cheap: a poll is one profile call per account, and mail is only re-downloaded when it changed.
+    private static let pollSeconds = 30
+
     /// `TINYMAIL_DEMO=1` shows fake emails and never touches the network (for UI work and screenshots).
     let demo = ProcessInfo.processInfo.environment["TINYMAIL_DEMO"] == "1"
 
@@ -105,16 +158,16 @@ final class MailStore: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshAll(force: false)
-                let secs = self?.prefs.refreshSeconds ?? 60
-                try? await Task.sleep(for: .seconds(max(15, secs)))
+                try? await Task.sleep(for: .seconds(Self.pollSeconds))
             }
         }
     }
 
     func refreshAll(force: Bool) async {
+        if demo { demoArrival(); return }
         guard !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false; lastUpdated = Date() }
+        defer { isRefreshing = false }
 
         await withTaskGroup(of: Void.self) { group in
             for account in prefs.accounts {
@@ -125,26 +178,32 @@ final class MailStore: ObservableObject {
 
     private func refresh(_ account: Account, force: Bool) async {
         let email = account.email
-        if itemsByAccount[email] == nil { status[email] = .loading }
+        if itemsByAccount[email] == nil { setStatus(.loading, for: email) }
         do {
             let token = try await accessToken(for: email)
             let profile = try await Gmail.profile(token: token)
             // historyId changes on any mailbox change (new mail, read/unread, archive).
-            if !force, historyIds[email] == profile.historyId, itemsByAccount[email] != nil {
-                status[email] = .ok
+            let limit = fetchLimit
+            if !force, historyIds[email] == profile.historyId, itemsByAccount[email] != nil,
+               (fetchedLimit[email] ?? 0) >= limit {
+                setStatus(.ok, for: email)
                 return
             }
-            let items = try await Gmail.recent(token: token, account: email, max: prefs.count, unreadOnly: prefs.unreadOnly)
-            itemsByAccount[email] = items.filter { !pendingArchive.contains($0.threadId) }
+            let items = try await Gmail.recent(token: token, account: email, max: limit, unreadOnly: prefs.unreadOnly,
+                                               known: knownMessages[email] ?? [:])
+            knownMessages[email] = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            if items.count < limit { reachedEnd.insert(email) } else { reachedEnd.remove(email) }
             historyIds[email] = profile.historyId
-            status[email] = .ok
+            fetchedLimit[email] = limit
+            setItems(items.filter { !pendingArchive.contains($0.threadId) }, for: email)
+            setStatus(.ok, for: email)
         } catch OAuthError.invalidGrant {
-            status[email] = .needsReauth
+            setStatus(.needsReauth, for: email)
         } catch GmailError.unauthorized {
             accessTokens[email] = nil // retry with a fresh token next cycle
-            status[email] = .error("Unauthorized, retrying")
+            setStatus(.error("Unauthorized, retrying"), for: email)
         } catch {
-            status[email] = .error(error.localizedDescription)
+            setStatus(.error(error.localizedDescription), for: email)
         }
     }
 
@@ -364,13 +423,32 @@ final class MailStore: ObservableObject {
         itemsByAccount = [
             a: [m(1, a, "Maya Cohen", "Dinner Thursday?", "Are you still up for the place on Dizengoff? I can book for 8", 3, true),
                 m(3, a, "GitHub", "[tinymail] PR #12 merged", "Your pull request was merged into main", 95, false),
-                m(5, a, "Airbnb", "Your trip to Lisbon is coming up", "Here's everything you need for check-in", 60 * 26, false)],
+                m(5, a, "Airbnb", "Your trip to Lisbon is coming up", "Here's everything you need for check-in", 60 * 26, false),
+                m(7, a, "Yoav Mizrahi", "Photos from Saturday", "Finally uploaded them, the sunset ones came out great", 60 * 60, false),
+                m(9, a, "The Browser", "Five essays for the weekend", "On attention, slow software, and the last lighthouse keepers", 60 * 24 * 4, false),
+                m(11, a, "Wolt", "Your order is on its way", "Estimated arrival 20–25 min", 60 * 24 * 6, false)],
             b: [m(2, b, "Dana Levi", "Q1 roadmap: review by Friday", "Left comments on sections 2 and 4, mostly about scope", 18, true),
                 m(4, b, "Linear", "3 issues assigned to you", "ENG-214 Fix token refresh race · ENG-219 …", 240, false),
-                m(6, b, "Stripe", "Your December invoice", "Invoice #4821 for $49.00 is now available", 60 * 50, false)],
+                m(6, b, "Stripe", "Your December invoice", "Invoice #4821 for $49.00 is now available", 60 * 50, false),
+                m(8, b, "Figma", "Noa commented on Onboarding v3", "“Can we try the empty state without the illustration?”", 60 * 75, false),
+                m(10, b, "Notion", "Weekly digest", "4 pages you follow were updated this week", 60 * 24 * 5, false)],
         ]
         for acct in prefs.accounts { status[acct.email] = .ok }
-        lastUpdated = now
+    }
+
+    /// Demo Refresh delivers a new email, to see how arriving mail looks.
+    private func demoArrival() {
+        guard let acct = prefs.accounts.randomElement()?.email else { return }
+        let n = (itemsByAccount.values.joined().count) + 1
+        let (from, subj, snip) = [
+            ("Noa Peretz", "Quick question about the deck", "Do you have the version with the updated numbers?"),
+            ("Calendar", "Reminder: Design review at 4pm", "Today · Room 3 · Noa, Dana, you"),
+            ("Amit Bar", "Lunch?", "Thinking the falafel place, 12:30"),
+        ][n % 3]
+        let item = MailItem(id: "d\(n)-\(UUID().uuidString.prefix(4))", threadId: "t\(n)", accountEmail: acct,
+                            from: from, fromAddress: from.lowercased().replacingOccurrences(of: " ", with: ".") + "@example.com",
+                            subject: subj, snippet: snip, date: Date(), unread: true)
+        itemsByAccount[acct, default: []].insert(item, at: 0)
     }
 
     // MARK: Accounts
@@ -410,6 +488,9 @@ final class MailStore: ObservableObject {
         itemsByAccount[email] = nil
         status[email] = nil
         historyIds[email] = nil
+        fetchedLimit[email] = nil
+        knownMessages[email] = nil
+        reachedEnd.remove(email)
         accessTokens[email] = nil
     }
 

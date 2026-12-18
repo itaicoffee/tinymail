@@ -24,9 +24,12 @@ Requires macOS 14 (Sonoma) or later, on Apple silicon or Intel.
 
 ## Features
 
-- Borderless translucent panel that sits **on the desktop** (behind windows, on every Space) or **floats** above everything
-- Last X emails, **combined** across accounts or **grouped by account**, each account with its own colour
-- Unread emails in bold, unread count in the menu bar, click a row to open the thread in Gmail
+- Borderless translucent panel that sits **on the desktop** (behind windows, on every Space) or **floats** above everything.
+  No header, no footer, no buttons: just your mail
+- **Newest first across all your accounts.** Drag the corner to make it taller and it shows more at a glance
+  (it snaps to whole rows); scroll for older mail, which keeps loading as you reach the bottom.
+- Unread emails in bold, unread count in the menu bar, click a row to open the thread in Gmail.
+  With more than one account, a coloured edge says which account each email is from
 - **Hover preview:** hover a row and the whole email opens in a same-size panel beside the widget
   (on whichever side has room), switching as you move between rows and vanishing when you leave.
   Remote images are blocked by default so hovering doesn't trigger tracking pixels (toggle in Settings).
@@ -41,7 +44,7 @@ Requires macOS 14 (Sonoma) or later, on Apple silicon or Intel.
   `j`/`k` or arrows move, `g`/`G` top/bottom, `l`/`→`/Space preview, `h`/`←` close preview, Enter/`o` open,
   `e` archive, `E` archive all from sender, `u` unsubscribe, `n` nuke, `z` undo, `r` refresh, `?` help. Hover a row to select it too.
 - Gmail API + OAuth. Refresh tokens are kept in the macOS Keychain.
-- Polls every 30s–5m but only re-downloads when the mailbox's `historyId` changes, so it's very cheap
+- Checks every 30s but only re-downloads when the mailbox's `historyId` changes, so it's very cheap
 
 ## Build from source
 
@@ -74,10 +77,12 @@ If an account is a Google Workspace (work) account, its admin may block unverifi
 
 ## Using it
 
-- **Move:** drag the header. **Resize:** drag the bottom-right corner. Position is remembered.
-- **Menu bar** ✉︎ icon: refresh, show/hide widget, open Gmail, settings, quit.
-- **Settings:** emails to show, combined vs by-account, unread only, preview line, refresh interval,
-  desktop vs floating, launch at login, and each account's colour (click its dot).
+- **Move:** drag its edge (the margin above or below the emails). **Resize:** drag the bottom-right corner
+  (it appears on hover); taller shows more emails. Position and size are remembered.
+- **Right-click its edge**, or use the **menu bar** ✉︎ icon: refresh, settings, hide. The menu bar icon also
+  shows the unread count and can open Gmail or quit.
+- **Settings:** unread only, preview line, hover preview, desktop vs floating, launch at login, and each
+  account's colour (click its dot).
 
 ## Notes
 

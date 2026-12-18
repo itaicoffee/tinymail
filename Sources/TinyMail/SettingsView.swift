@@ -45,16 +45,6 @@ struct SettingsView: View {
             } header: { Text("Accounts") }
 
             Section {
-                Stepper(value: $prefs.count, in: 1...30) {
-                    LabeledContent("Emails to show", value: "\(prefs.count)")
-                }
-                Picker("Layout", selection: $prefs.layout) {
-                    ForEach(LayoutMode.allCases) { Text($0.label).tag($0) }
-                }
-                Text(prefs.layout == .combined
-                     ? "Shows the newest \(prefs.count) emails from all accounts merged."
-                     : "Shows the newest \(prefs.count) emails for each account.")
-                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Unread only", isOn: $prefs.unreadOnly)
                 Toggle("Show preview line", isOn: $prefs.showSnippets)
                 Toggle("Show full email when hovering", isOn: $prefs.previewOnHover)
@@ -63,12 +53,6 @@ struct SettingsView: View {
                     Toggle("Load remote images in preview", isOn: $prefs.previewRemoteImages)
                     Text("Off by default: remote images often include tracking pixels, so loading them on hover tells senders you opened the email.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                Picker("Check every", selection: $prefs.refreshSeconds) {
-                    Text("30 seconds").tag(30)
-                    Text("1 minute").tag(60)
-                    Text("2 minutes").tag(120)
-                    Text("5 minutes").tag(300)
                 }
             } header: { Text("Display") }
 
@@ -82,7 +66,7 @@ struct SettingsView: View {
                 if let loginError {
                     Text(loginError).font(.caption).foregroundStyle(.red)
                 }
-                Text("Drag the widget by its header; resize it from the bottom-right corner.")
+                Text("The widget shows as many emails as fit: drag its bottom-right corner to see more or fewer. Move it by its edge; right-click the edge for Refresh and Settings.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("Window") }
 

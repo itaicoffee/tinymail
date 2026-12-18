@@ -30,6 +30,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         prefs.$placement.sink { [weak self] p in self?.applyPlacement(p) }.store(in: &bag)
         prefs.$widgetVisible.sink { [weak self] v in self?.setWidgetVisible(v) }.store(in: &bag)
+        // Turning the preview line on or off changes row height: keep the same number of rows.
+        prefs.$showSnippets.dropFirst().removeDuplicates().sink { [weak self] snippets in
+            guard let self else { return }
+            self.setWidgetHeight(WidgetMetrics.height(rows: self.store.capacity, snippets: snippets))
+        }.store(in: &bag)
         store.$itemsByAccount.sink { [weak self] _ in
             DispatchQueue.main.async { self?.updateStatusTitle() }
         }.store(in: &bag)
@@ -41,9 +46,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Widget window
 
+    /// Demo mode keeps its own frame, so screenshots never move the real widget.
+    private var frameName: String { store.demo ? "TinyMailDemoFrame" : "TinyMailFrame" }
+
     private func makeWidgetWindow() {
         let w = WidgetWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: WidgetMetrics.height(rows: 7, snippets: prefs.showSnippets)),
             styleMask: [.borderless, .fullSizeContentView],
             backing: .buffered, defer: false
         )
@@ -53,14 +61,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.isMovableByWindowBackground = false
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        w.contentView = NSHostingView(rootView: WidgetView(openSettings: { [weak self] in self?.showSettings() }))
+        let host = NSHostingView(rootView: WidgetView(openSettings: { [weak self] in self?.showSettings() }))
+        host.sizingOptions = [] // the window's size drives the layout, not the other way round
+        w.contentView = host
 
-        if !w.setFrameUsingName("TinyMailFrame"), let screen = NSScreen.main {
+        if w.setFrameUsingName(frameName) {
+            // AppKit restores only the position of a window that isn't .resizable (a borderless one isn't),
+            // so put the saved size back too: the height is how many emails the widget shows.
+            let saved = (UserDefaults.standard.string(forKey: "NSWindow Frame \(frameName)") ?? "")
+                .split(separator: " ").compactMap { Double($0) }
+            if saved.count >= 4 {
+                let top = w.frame.maxY
+                w.setFrame(NSRect(x: w.frame.minX, y: top - saved[3], width: saved[2], height: saved[3]), display: false)
+            }
+        } else if let screen = NSScreen.main {
             let v = screen.visibleFrame
             w.setFrameTopLeftPoint(NSPoint(x: v.maxX - 340 - 24, y: v.maxY - 24))
         }
-        w.setFrameAutosaveName("TinyMailFrame")
+        w.setFrameAutosaveName(frameName)
         widget = w
+        // A frame saved by an older build may not hold a whole number of rows.
+        setWidgetHeight(WidgetMetrics.snap(height: w.frame.height, snippets: prefs.showSnippets))
+    }
+
+    /// Resizes the widget keeping its top edge where it is.
+    private func setWidgetHeight(_ h: CGFloat) {
+        var f = widget.frame
+        f.origin.y = f.maxY - h
+        f.size.height = h
+        widget.setFrame(f, display: true, animate: widget.isVisible)
     }
 
     private func applyPlacement(_ p: WindowPlacement) {

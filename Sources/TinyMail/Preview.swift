@@ -147,8 +147,8 @@ struct PreviewView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(VisualEffect().ignoresSafeArea())
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.12)))
+        .clipShape(RoundedRectangle(cornerRadius: WidgetMetrics.cornerRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: WidgetMetrics.cornerRadius, style: .continuous).strokeBorder(.white.opacity(0.12)))
     }
 
     private func header(_ item: MailItem) -> some View {
@@ -184,7 +184,21 @@ struct PreviewView: View {
         .padding(.horizontal, 14).padding(.vertical, 12)
     }
 
-    @ViewBuilder private var content: some View {
+    /// The web view stays in the tree for the panel's whole life and is only hidden while not needed.
+    /// Swapping it in and out per state (as a `switch` would) builds a new WKWebView, and with it a new
+    /// WebContent process, for nearly every hover: by far the slowest part of showing a preview.
+    private var content: some View {
+        let html: String? = { if case .loaded(let b) = c.state { return b.html } else { return nil } }()
+        return ZStack {
+            HTMLView(html: html, allowRemote: prefs.previewRemoteImages)
+                .padding(HTMLView.inset)
+                .mask(fade)
+                .opacity(html == nil ? 0 : 1)
+            if html == nil { nonHTMLContent }
+        }
+    }
+
+    @ViewBuilder private var nonHTMLContent: some View {
         switch c.state {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -193,11 +207,7 @@ struct PreviewView: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         case .loaded(let b):
-            if let html = b.html {
-                HTMLView(html: html, allowRemote: prefs.previewRemoteImages)
-                    .padding(8)
-                    .mask(fade)
-            } else {
+            if b.html == nil {
                 Text(Self.cleanText(b.text ?? "(empty message)"))
                     .font(.system(size: 12.5))
                     .lineSpacing(2)
@@ -244,8 +254,10 @@ struct PreviewView: View {
 
 /// Renders email HTML with JavaScript off and (by default) no remote loads, scaled to fit the width.
 struct HTMLView: NSViewRepresentable {
-    let html: String
+    /// nil keeps whatever is showing (it's hidden then), so there's no needless reload.
+    let html: String?
     let allowRemote: Bool
+    static let inset: CGFloat = 8
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var last = ""
@@ -268,12 +280,20 @@ struct HTMLView: NSViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = context.coordinator
         web.wantsLayer = true
-        web.layer?.cornerRadius = 10
+        // Concentric with the panel's bottom corners, which it sits `inset` in from.
+        web.layer?.cornerRadius = WidgetMetrics.concentric(Self.inset)
+        web.layer?.cornerCurve = .continuous
         web.layer?.masksToBounds = true
+        web.loadHTMLString("", baseURL: nil) // start the WebContent process now, not on the first hover
         return web
     }
 
     func updateNSView(_ web: WKWebView, context: Context) {
+        guard let html else {
+            // Blank it while hidden, so the last email doesn't flash before the next one renders.
+            if !context.coordinator.last.isEmpty { context.coordinator.last = ""; web.loadHTMLString("", baseURL: nil) }
+            return
+        }
         let doc = Self.wrap(html, allowRemote: allowRemote)
         guard doc != context.coordinator.last else { return }
         context.coordinator.last = doc
